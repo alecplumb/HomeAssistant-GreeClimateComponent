@@ -114,6 +114,13 @@ PLATFORMS = [
 
 _LOGGER = logging.getLogger(__name__)
 
+# A unit that did not answer during the setup is tried again in the background
+# after this many seconds, then with a wait that doubles up to the maximum.
+# When it answers, the entry reloads, so the unit gets its coordinator and its
+# entities (issue 670).
+UNREACHABLE_RETRY_MIN = 30.0
+UNREACHABLE_RETRY_MAX = 300.0
+
 
 @dataclass(frozen=True)
 class _PendingDevice:
@@ -282,6 +289,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeConfigEntry) -> bool
             )
         )
 
+    # Units that did not answer, tried again after the setup (issue 670)
+    unreachable: list[_PendingDevice] = []
+
     async def bind_unit(unit: _PendingDevice) -> GreeCoordinator | None:
         """Bind one unit and make its coordinator. None when it is not reachable."""
         nonlocal cloud_conf, mqtt_transport, token_refreshed
@@ -327,6 +337,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeConfigEntry) -> bool
                 translation_domain=DOMAIN, translation_key="bad_credentials"
             ) from err
         except GreeConnectionError as err:
+            # Also when the unit was found at a new address: it is not bound
+            # yet, so it is tried again below, at that address.
             if not await try_find_new_ip(hass, device, entry):
                 _LOGGER.exception("Error setting up device %s", unit.mac)
                 create_device_connection_issue(
@@ -341,6 +353,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeConfigEntry) -> bool
                         await coordinator.async_shutdown()
                     await async_disconnect_transports([mqtt_transport])
                     raise ConfigEntryNotReady from err
+            unreachable.append(unit)
             return None
         except Exception as err:
             _LOGGER.exception("Error setting up device %s", unit.mac)
@@ -403,6 +416,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeConfigEntry) -> bool
     ):
         await mqtt_transport.disconnect()
 
+    if unreachable and not coordinators:
+        # Nothing to set up yet. Home Assistant tries the setup again later,
+        # with its own backoff, so the units bind once they answer.
+        raise ConfigEntryNotReady(
+            "No unit of this entry answered: "
+            + ", ".join(unit.name or unit.mac for unit in unreachable)
+        )
+
+    if unreachable:
+        # The units that answered work now. The others are tried again in the
+        # background, and the entry reloads when one of them answers.
+        entry.async_create_background_task(
+            hass,
+            _async_retry_unreachable(hass, entry, unreachable, mqtt_transport),
+            f"{DOMAIN} retry unreachable units {entry.entry_id}",
+        )
+
     entry.runtime_data = {}
     entry.runtime_data = coordinators
 
@@ -421,6 +451,55 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeConfigEntry) -> bool
     # The sub-unit devices exist now, link them to their controller
     reconcile_vrf_controllers(hass, entry, device_configs)
     return True
+
+
+async def _async_retry_unreachable(
+    hass: HomeAssistant,
+    entry: GreeConfigEntry,
+    units: list[_PendingDevice],
+    mqtt_transport: GreeMqttTransport | None,
+) -> None:
+    """Try the units that did not answer at setup, and reload when one answers.
+
+    The entry reload binds every unit again and makes their coordinators. The
+    task belongs to the entry, so an unload stops it.
+    """
+    delay = UNREACHABLE_RETRY_MIN
+    while True:
+        await asyncio.sleep(delay)
+        for unit in units:
+            try:
+                await unit.device.bind_with_transport(
+                    preferred_local_version=unit.preferred_local_version,
+                    local_controller_mac=unit.mac_controller_local,
+                    local_transport=unit.local_transport,
+                    mqtt_controller_mac=unit.mac_controller_cloud,
+                    mqtt_transport=mqtt_transport,
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "Device %s still does not answer, next try in %.0f s: %s",
+                    unit.mac,
+                    min(delay * 2, UNREACHABLE_RETRY_MAX),
+                    err,
+                )
+                continue
+
+            _LOGGER.info(
+                "Device %s answers again, reloading entry '%s'",
+                unit.mac,
+                entry.entry_id,
+            )
+            # The reload binds it again with a coordinator, so this bind must
+            # not keep the device on the transport.
+            try:
+                await unit.device.unbind_device()
+            except Exception:
+                _LOGGER.debug("Error unbinding device %s", unit.mac, exc_info=True)
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+            return
+
+        delay = min(delay * 2, UNREACHABLE_RETRY_MAX)
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: GreeConfigEntry) -> bool:

@@ -7,6 +7,7 @@ See `conftest.py` for what is real and what is faked.
 # A test takes a fixture as an argument with the same name. That is the
 # pytest pattern, not shadowing.
 
+import asyncio
 import copy
 import logging
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from aiomqtt.exceptions import MqttConnectError, MqttError
 import pytest
 
+from custom_components import gree_custom as gree_init
 from custom_components.gree_custom import helpers as gree_helpers
 from custom_components.gree_custom.aiogree import transport_mqtt
 from custom_components.gree_custom.aiogree.api import GreeDiscoveredDevice
@@ -711,3 +713,58 @@ async def test_a_new_address_found_by_discovery_is_saved(
         CONF_DEVICE_CONNECTION_LOCAL
     ]
     assert old_local[CONF_HOST] != new_host
+
+
+async def test_a_lone_unit_that_does_not_answer_retries_the_setup(
+    hass: HomeAssistant, gree: GreeEnv
+) -> None:
+    """Issue 670: the unit is quiet when Home Assistant starts.
+
+    Before, the entry loaded without a coordinator for it, and nothing tried
+    again until a manual reload. Now the entry has nothing to set up, so Home
+    Assistant retries the setup until the unit answers.
+    """
+    unit_a = gree.devices[MAC_A]
+    host_a = await gree.start_udp(unit_a)
+    entry = await add_entry(hass, ["local"], [MAC_A], [host_a])
+
+    unit_a.ignore_first = len(unit_a.requests) + 1_000_000
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert not gree.open_udp()
+
+
+async def test_a_quiet_unit_next_to_a_working_one_is_bound_when_it_answers(
+    hass: HomeAssistant, gree: GreeEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue 670: one quiet unit must not block the others, nor stay dead.
+
+    A works at once. B is tried again in the background, and when it answers,
+    the entry reloads with both.
+    """
+    monkeypatch.setattr(gree_init, "UNREACHABLE_RETRY_MIN", 0.05)
+    unit_a = gree.devices[MAC_A]
+    unit_b = gree.devices[MAC_B]
+    host_a = await gree.start_udp(unit_a)
+    host_b = await gree.start_udp(unit_b)
+    entry = await add_entry(hass, ["local"], [MAC_A, MAC_B], [host_a, host_b])
+
+    unit_b.ignore_first = len(unit_b.requests) + 1_000_000
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert list(entry.runtime_data) == [MAC_A]
+
+    unit_b.ignore_first = 0
+    for _ in range(200):
+        await asyncio.sleep(0.05)
+        await hass.async_block_till_done()
+        if list(entry.runtime_data) == [MAC_A, MAC_B]:
+            break
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert list(entry.runtime_data) == [MAC_A, MAC_B]
+    gree.assert_only_entry_connections()
